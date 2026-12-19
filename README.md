@@ -38,6 +38,10 @@ Homebrew on Linux:
 brew install itegmark/tap/everyfile
 ```
 
+The tarball and Homebrew use the desktop libraries your distribution already has
+(libxkbcommon, Wayland, libxcb, fontconfig, a Vulkan driver); the .deb and .rpm install
+them when missing.
+
 Then start **Everyfile** from your app menu, or run `everyfile`. The first start indexes
 the disk in the background; browsing works at once.
 

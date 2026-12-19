@@ -69,6 +69,8 @@ jobs:
     needs: version
     runs-on: ubuntu-24.04
     steps:
+      - name: Desktop libraries (present on any Linux desktop)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libxcb1 libfontconfig1 libfreetype6 libvulkan1
       - run: |
           v=${{ needs.version.outputs.v }}
           curl -fsSLO "$BASE/v$v/everyfile-$v-x86_64-linux.tar.gz"
@@ -79,6 +81,8 @@ jobs:
     needs: version
     runs-on: ubuntu-24.04
     steps:
+      - name: Desktop libraries (present on any Linux desktop)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libxcb1 libfontconfig1 libfreetype6 libvulkan1
       - run: |
           eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
           brew install itegmark/tap/everyfile
