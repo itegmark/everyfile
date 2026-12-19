@@ -1,0 +1,23 @@
+[package]
+name = "everyfile-watchd"
+description = "Everyfile's privileged change watcher (fanotify) and its client protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "everyfile-watchd"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2.191"
+rustix = { version = "1.1.6", features = ["event", "fs", "net", "process"] }
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Copyright 2026 Ilya Tegmark -->
+<component type="desktop-application">
+  <id>io.github.itegmark.Everyfile</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+
+  <name>Everyfile</name>
+  <summary>File explorer with instant whole-disk search</summary>
+  <developer id="io.github.itegmark">
+    <name>Ilya Tegmark</name>
+  </developer>
+
+  <description>
+    <p>
+      Everyfile is a file explorer for Linux in the spirit of the Windows 11 File Explorer,
+      with an index of every file name on the computer that searches as you type.
+    </p>
+    <ul>
+      <li>Tabs, a navigation pane with pinned folders and devices, an address bar with breadcrumbs, and a details view with sortable, groupable columns</li>
+      <li>Search the current folder or the whole computer in about a millisecond per keystroke, with match case, full path and regex</li>
+      <li>Copy, move, rename, trash and delete with a job queue, conflict questions and undo for the whole app</li>
+      <li>Clipboard and drag and drop with other apps, Open with, removable drives, and compress and extract</li>
+      <li>An optional system service keeps the index current as files change</li>
+    </ul>
+    <p>
+      The command-line search, ew, uses the same index.
+    </p>
+  </description>
+
+  <launchable type="desktop-id">io.github.itegmark.Everyfile.desktop</launchable>
+  <provides>
+    <binary>everyfile</binary>
+    <binary>ew</binary>
+  </provides>
+
+  <url type="homepage">https://github.com/itegmark/everyfile</url>
+  <url type="bugtracker">https://github.com/itegmark/everyfile/issues</url>
+  <url type="vcs-browser">https://github.com/itegmark/everyfile</url>
+
+  <screenshots>
+    <screenshot type="default">
+      <caption>A folder in the details view</caption>
+      <image>https://raw.githubusercontent.com/itegmark/everyfile/main/docs/screenshots/folder-palenight.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Searching the whole computer as you type</caption>
+      <image>https://raw.githubusercontent.com/itegmark/everyfile/main/docs/screenshots/search-blueberry.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Grouping by type</caption>
+      <image>https://raw.githubusercontent.com/itegmark/everyfile/main/docs/screenshots/group-type-blueberry.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>A name conflict during a copy</caption>
+      <image>https://raw.githubusercontent.com/itegmark/everyfile/main/docs/screenshots/conflict-blueberry.png</image>
+    </screenshot>
+  </screenshots>
+
+  <categories>
+    <category>System</category>
+    <category>FileTools</category>
+    <category>FileManager</category>
+  </categories>
+  <keywords>
+    <keyword>files</keyword>
+    <keyword>folders</keyword>
+    <keyword>explorer</keyword>
+    <keyword>search</keyword>
+    <keyword>find</keyword>
+    <keyword>locate</keyword>
+  </keywords>
+
+  <content_rating type="oars-1.1"/>
+
+  <releases>
+    <release version="0.3.0" date="2026-12-20">
+      <description>
+        <p>First public release, under the new name Everyfile.</p>
+      </description>
+    </release>
+  </releases>
+</component>

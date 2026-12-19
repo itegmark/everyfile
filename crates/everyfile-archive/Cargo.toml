@@ -1,0 +1,34 @@
+[package]
+name = "everyfile-archive"
+description = "Everyfile's archives: safe compress and extract (no GUI)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+log = "0.4"
+rustix = { version = "1.1.6", features = ["fs"] }
+# Local time for zip's DOS timestamps.
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# Archive formats (TRD OPS-18). Pure-Rust backends except zstd, whose C library is built
+# from vendored sources with the system C compiler.
+tar = { version = "0.4.47", default-features = false }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+bzip2 = "0.6"
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz"] }
+zstd = { version = "0.14", default-features = false }
+zip = { version = "9.10", default-features = false, features = [
+    "deflate-flate2-zlib-rs",
+    "deflate64",
+    "bzip2",
+    "zstd",
+    "lzma",
+    "xz",
+] }
+
+[dev-dependencies]
+tempfile = "3"
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz", "encoder"] }

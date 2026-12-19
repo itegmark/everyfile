@@ -1,0 +1,28 @@
+# TRD TEST-1: make check on every push, on Ubuntu with the packages of TRD 4.3, then the
+# .deb (CLI-8) as an artifact.
+name: CI
+on:
+  push:
+  pull_request:
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build prerequisites (TRD 4.3)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev \
+            libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers \
+            pkg-config dbus fakeroot dpkg-dev e2fsprogs
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: make check
+      - run: make deb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: everyfile-deb
+          path: target/dist/*.deb

@@ -1,0 +1,23 @@
+[package]
+name = "everyfile-system"
+description = "Everyfile's system services: UDisks2 drives, mount table watching, org.freedesktop.FileManager1 (no GUI)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+everyfile-fs = { path = "../everyfile-fs" }
+log = "0.4"
+# zbus 5 with its own async-io backend: no tokio (TRD 7.5). `blocking-api` adds the blocking
+# wrappers only, no extra crates.
+zbus = { version = "5.19.0", default-features = false, features = ["async-io", "blocking-api"] }
+rustix = { version = "1.1.6", features = ["event", "fs"] }
+async-io = "2.6.0"
+async-channel = "2.5.0"
+futures-lite = "2.7.0"
+
+[dev-dependencies]
+tempfile = "3"

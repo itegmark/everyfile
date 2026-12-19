@@ -1,0 +1,960 @@
+diff -ruN a/src/gpui_platform_linux.rs b/src/gpui_platform_linux.rs
+--- a/src/gpui_platform_linux.rs
++++ b/src/gpui_platform_linux.rs
+@@ -2,3 +2,5 @@
+ mod linux;
+ 
+ pub use linux::{current_platform, linux_platform};
++// EVERYFILE PATCH: activation tokens handed over by another process (see EVERYFILE-PATCH.md).
++pub use linux::{activation_token_request, hand_activation_token};
+diff -ruN a/src/linux/display_connection.rs b/src/linux/display_connection.rs
+--- a/src/linux/display_connection.rs
++++ b/src/linux/display_connection.rs
+@@ -167,6 +167,15 @@
+     }
+ 
+     pub(crate) fn open_uri(&self, uri: &str) {
++        // EVERYFILE PATCH: only Wayland answers a token request; it never reaches xdg-open.
++        if let Some(id) = crate::linux::token_request_id(uri) {
++            match self {
++                #[cfg(feature = "wayland")]
++                DisplayConnection::Wayland(connection) => connection.open_uri(uri),
++                _ => crate::linux::answer_token_request(id, None),
++            }
++            return;
++        }
+         dispatch!(self, connection => connection.open_uri(uri), headless => ())
+     }
+ 
+diff -ruN a/src/linux/file_clipboard.rs b/src/linux/file_clipboard.rs
+--- a/src/linux/file_clipboard.rs
++++ b/src/linux/file_clipboard.rs
+@@ -0,0 +1,550 @@
++//! EVERYFILE PATCH: file lists on the Linux clipboard (Wayland and X11).
++//!
++//! Upstream `gpui_platform_linux` 0.3.0 only writes text to the clipboard and only reads text or
++//! images, although `gpui::ClipboardEntry::ExternalPaths` exists in the API. This module adds the
++//! formats file managers use (Nautilus, COSMIC Files, Dolphin, Thunar, ...), without changing the
++//! `gpui` crate. See `EVERYFILE-PATCH.md` at the crate root.
++//!
++//! # Convention (no `gpui` changes needed)
++//!
++//! A [`ClipboardItem`] is a *file list* when it contains at least one
++//! `ClipboardEntry::ExternalPaths` entry with at least one path.
++//!
++//! * **Cut vs copy**: the item is a *cut* when it also contains a `ClipboardEntry::String` whose
++//!   metadata is exactly [`CUT_MARKER`] (`"x-everyfile-cut"`). Otherwise it is a copy.
++//! * **Plain text**: other programs that ask for text get the concatenated text of the item's
++//!   `String` entries; when that is empty, the paths, one per line.
++//!
++//! Writing such an item offers, besides the usual text types:
++//! `text/uri-list` (`file://` URIs, CRLF-terminated, RFC 2483),
++//! `x-special/gnome-copied-files` (`copy` or `cut`, then one URI per line, LF-separated) and,
++//! for a cut only, `application/x-kde-cutselection` (`1`).
++//!
++//! Reading from another program prefers `x-special/gnome-copied-files`, else `text/uri-list`
++//! together with `application/x-kde-cutselection` (cut when its first byte is `1`). The result
++//! is an item with two entries, in this order:
++//!
++//! 1. `ExternalPaths(paths)`
++//! 2. `String { text, metadata }`, where `text` is the source's own plain text if it offered
++//!    any (so `ClipboardItem::text()` behaves exactly as before for text callers), else the
++//!    paths one per line; `metadata` is `Some(CUT_MARKER)` for a cut, else `None`.
++//!
++//! Anything else (text, images, our own in-process item) is handled exactly as upstream.
++//!
++//! # Validation (ROB-3)
++//!
++//! Incoming data is untrusted: payloads larger than [`MAX_PAYLOAD_BYTES`] or with more than
++//! [`MAX_PATHS`] URIs are rejected as a whole (a silently truncated paste would be worse than
++//! none); the payload must be UTF-8; blank lines and `#` comment lines are skipped; only
++//! `file://` URIs with an empty or `localhost` host are accepted; lines that do not parse, paths
++//! containing NUL and paths longer than [`MAX_PATH_BYTES`] are skipped with a log line. A list
++//! with no valid path is not a file list, and reading falls back to text.
++
++use std::path::{Path, PathBuf};
++
++use gpui::{ClipboardEntry, ClipboardItem, ClipboardString, ExternalPaths};
++use url::Url;
++
++/// Metadata of a `ClipboardEntry::String` that marks a file-list item as *cut* (move on paste).
++pub const CUT_MARKER: &str = "x-everyfile-cut";
++
++/// RFC 2483 URI list. Also used by drag and drop.
++pub(crate) const URI_LIST_MIME_TYPE: &str = "text/uri-list";
++/// GNOME / GTK file managers (and COSMIC Files, Thunar, Nemo, Caja).
++pub(crate) const GNOME_COPIED_FILES_MIME_TYPE: &str = "x-special/gnome-copied-files";
++/// KDE: `1` when the URIs in `text/uri-list` were cut.
++pub(crate) const KDE_CUT_SELECTION_MIME_TYPE: &str = "application/x-kde-cutselection";
++
++/// Largest incoming payload accepted for one MIME type.
++pub(crate) const MAX_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
++/// Most URIs accepted in one incoming payload.
++pub(crate) const MAX_PATHS: usize = 100_000;
++/// Longest decoded path accepted (Linux `PATH_MAX`).
++pub(crate) const MAX_PATH_BYTES: usize = 4096;
++
++/// A list of files on the clipboard, plus whether they were cut.
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub(crate) struct FileList {
++    pub paths: Vec<PathBuf>,
++    pub cut: bool,
++}
++
++/// The bytes offered for each MIME type when writing a [`FileList`].
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub(crate) struct EncodedFileList {
++    /// `text/uri-list`
++    pub uri_list: Vec<u8>,
++    /// `x-special/gnome-copied-files`
++    pub gnome_copied_files: Vec<u8>,
++    /// `application/x-kde-cutselection`, only for a cut.
++    pub kde_cut_selection: Option<Vec<u8>>,
++    /// Text types (`text/plain;charset=utf-8`, `UTF8_STRING`, `text/plain`).
++    pub text: Vec<u8>,
++}
++
++impl EncodedFileList {
++    /// The file MIME types to offer, in order of preference.
++    pub fn mime_types(&self) -> Vec<&'static str> {
++        let mut types = vec![GNOME_COPIED_FILES_MIME_TYPE, URI_LIST_MIME_TYPE];
++        if self.kde_cut_selection.is_some() {
++            types.push(KDE_CUT_SELECTION_MIME_TYPE);
++        }
++        types
++    }
++
++    /// Bytes for one of the file MIME types; `None` for any other type (the caller then sends
++    /// text).
++    pub fn bytes_for_file_mime(&self, mime_type: &str) -> Option<&[u8]> {
++        match mime_type {
++            URI_LIST_MIME_TYPE => Some(&self.uri_list),
++            GNOME_COPIED_FILES_MIME_TYPE => Some(&self.gnome_copied_files),
++            KDE_CUT_SELECTION_MIME_TYPE => self.kde_cut_selection.as_deref(),
++            _ => None,
++        }
++    }
++}
++
++/// `file://` URI for an absolute path; `None` for a relative path.
++fn file_uri(path: &Path) -> Option<String> {
++    Url::from_file_path(path).ok().map(String::from)
++}
++
++/// Encodes a file list for every MIME type. `text` is the plain text to offer; `None` means
++/// "the paths, one per line". Returns `None` when no path can be expressed as a `file://` URI.
++pub(crate) fn encode_file_list(list: &FileList, text: Option<String>) -> Option<EncodedFileList> {
++    let uris: Vec<String> = list
++        .paths
++        .iter()
++        .filter_map(|path| {
++            let uri = file_uri(path);
++            if uri.is_none() {
++                log::warn!("clipboard: not offering relative path {path:?}");
++            }
++            uri
++        })
++        .collect();
++    if uris.is_empty() {
++        return None;
++    }
++
++    let mut uri_list = String::new();
++    for uri in &uris {
++        uri_list.push_str(uri);
++        uri_list.push_str("\r\n");
++    }
++
++    // Nautilus writes no trailing newline; some readers turn a trailing empty line into an
++    // empty URI.
++    let mut gnome = String::from(if list.cut { "cut" } else { "copy" });
++    for uri in &uris {
++        gnome.push('\n');
++        gnome.push_str(uri);
++    }
++
++    let text = text.unwrap_or_else(|| paths_as_text(&list.paths));
++
++    Some(EncodedFileList {
++        uri_list: uri_list.into_bytes(),
++        gnome_copied_files: gnome.into_bytes(),
++        kde_cut_selection: list.cut.then(|| b"1".to_vec()),
++        text: text.into_bytes(),
++    })
++}
++
++/// The paths one per line, without a trailing newline.
++pub(crate) fn paths_as_text(paths: &[PathBuf]) -> String {
++    paths
++        .iter()
++        .map(|path| path.to_string_lossy())
++        .collect::<Vec<_>>()
++        .join("\n")
++}
++
++/// Checks size and encoding of an incoming payload.
++fn payload_str<'a>(bytes: &'a [u8], mime_type: &str) -> Option<&'a str> {
++    if bytes.len() > MAX_PAYLOAD_BYTES {
++        log::warn!(
++            "clipboard: ignoring {mime_type} of {} bytes (limit {MAX_PAYLOAD_BYTES})",
++            bytes.len()
++        );
++        return None;
++    }
++    match std::str::from_utf8(bytes) {
++        Ok(text) => Some(text),
++        Err(err) => {
++            log::warn!("clipboard: ignoring {mime_type} that is not UTF-8: {err}");
++            None
++        }
++    }
++}
++
++/// Parses URI lines into local paths. Skips blank lines, `#` comments and bad URIs; returns
++/// `None` when there are more than [`MAX_PATHS`] URIs.
++fn parse_uri_lines<'a>(lines: impl Iterator<Item = &'a str>, mime_type: &str) -> Option<Vec<PathBuf>> {
++    let mut paths = Vec::new();
++    for line in lines {
++        let line = line.trim_matches(|c: char| c == '\r' || c == '\0' || c.is_ascii_whitespace());
++        if line.is_empty() || line.starts_with('#') {
++            continue;
++        }
++        if paths.len() == MAX_PATHS {
++            log::warn!("clipboard: ignoring {mime_type} with more than {MAX_PATHS} URIs");
++            return None;
++        }
++        let url = match Url::parse(line) {
++            Ok(url) => url,
++            Err(err) => {
++                log::warn!("clipboard: skipping malformed URI in {mime_type}: {err}");
++                continue;
++            }
++        };
++        if url.scheme() != "file" {
++            log::info!("clipboard: skipping non-file URI in {mime_type}");
++            continue;
++        }
++        // `to_file_path` fails for a host other than empty or `localhost`.
++        let Ok(path) = url.to_file_path() else {
++            log::warn!("clipboard: skipping file URI with a remote host in {mime_type}");
++            continue;
++        };
++        let raw = path.as_os_str().as_encoded_bytes();
++        if raw.contains(&0) || raw.len() > MAX_PATH_BYTES || !path.is_absolute() {
++            log::warn!("clipboard: skipping invalid path in {mime_type}");
++            continue;
++        }
++        paths.push(path);
++    }
++    Some(paths)
++}
++
++/// Decodes `x-special/gnome-copied-files`. `None` when malformed or without a valid path.
++pub(crate) fn decode_gnome_copied_files(bytes: &[u8]) -> Option<FileList> {
++    let text = payload_str(bytes, GNOME_COPIED_FILES_MIME_TYPE)?;
++    let mut lines = text.split('\n');
++    let cut = match lines.next().map(|line| line.trim()) {
++        Some("copy") => false,
++        Some("cut") => true,
++        _ => {
++            log::warn!("clipboard: {GNOME_COPIED_FILES_MIME_TYPE} without copy/cut header");
++            return None;
++        }
++    };
++    let paths = parse_uri_lines(lines, GNOME_COPIED_FILES_MIME_TYPE)?;
++    (!paths.is_empty()).then_some(FileList { paths, cut })
++}
++
++/// Decodes `text/uri-list` (accepts CRLF or LF). `None` when invalid or without a valid path.
++pub(crate) fn decode_uri_list(bytes: &[u8]) -> Option<Vec<PathBuf>> {
++    let text = payload_str(bytes, URI_LIST_MIME_TYPE)?;
++    let paths = parse_uri_lines(text.split('\n'), URI_LIST_MIME_TYPE)?;
++    (!paths.is_empty()).then_some(paths)
++}
++
++/// Decodes `application/x-kde-cutselection`: cut when the first byte is `1` (as KIO reads it).
++pub(crate) fn decode_kde_cut_selection(bytes: &[u8]) -> bool {
++    bytes.first() == Some(&b'1')
++}
++
++/// The file list in an item written by the app, per the convention in the module docs.
++pub(crate) fn file_list_from_item(item: &ClipboardItem) -> Option<FileList> {
++    let mut paths = Vec::new();
++    let mut cut = false;
++    for entry in item.entries() {
++        match entry {
++            ClipboardEntry::ExternalPaths(external) => {
++                paths.extend(external.paths().iter().cloned())
++            }
++            ClipboardEntry::String(string) => {
++                cut |= string.metadata.as_deref() == Some(CUT_MARKER);
++            }
++            _ => {}
++        }
++    }
++    (!paths.is_empty()).then_some(FileList { paths, cut })
++}
++
++/// Encodes an item written by the app if it is a file list; `None` for any other item, which
++/// the backends then handle exactly as upstream.
++pub(crate) fn encode_item(item: &ClipboardItem) -> Option<EncodedFileList> {
++    let list = file_list_from_item(item)?;
++    let text: String = item
++        .entries()
++        .iter()
++        .filter_map(|entry| match entry {
++            ClipboardEntry::String(string) => Some(string.text().as_str()),
++            _ => None,
++        })
++        .collect();
++    encode_file_list(&list, (!text.is_empty()).then_some(text))
++}
++
++/// Builds the item returned for a file list read from another program. `text` is the plain
++/// text the source offered, if any.
++pub(crate) fn item_from_file_list(list: FileList, text: Option<String>) -> ClipboardItem {
++    let text = text
++        .filter(|text| !text.is_empty())
++        .unwrap_or_else(|| paths_as_text(&list.paths));
++    let mut string = ClipboardString::new(text);
++    if list.cut {
++        string.metadata = Some(CUT_MARKER.to_string());
++    }
++    ClipboardItem {
++        entries: vec![
++            ClipboardEntry::ExternalPaths(ExternalPaths(list.paths.into_iter().collect())),
++            ClipboardEntry::String(string),
++        ],
++    }
++}
++
++/// Reads a file list from another program, given which MIME types it offers and a way to fetch
++/// one of them. Order: `x-special/gnome-copied-files`, else `text/uri-list` with
++/// `application/x-kde-cutselection`. Shared by the Wayland and X11 backends.
++pub(crate) fn read_file_list(
++    has_mime_type: impl Fn(&str) -> bool,
++    mut read: impl FnMut(&str) -> Option<Vec<u8>>,
++) -> Option<FileList> {
++    if has_mime_type(GNOME_COPIED_FILES_MIME_TYPE) {
++        if let Some(list) = read(GNOME_COPIED_FILES_MIME_TYPE)
++            .as_deref()
++            .and_then(decode_gnome_copied_files)
++        {
++            return Some(list);
++        }
++    }
++    if has_mime_type(URI_LIST_MIME_TYPE) {
++        let paths = read(URI_LIST_MIME_TYPE).as_deref().and_then(decode_uri_list)?;
++        let cut = has_mime_type(KDE_CUT_SELECTION_MIME_TYPE)
++            && read(KDE_CUT_SELECTION_MIME_TYPE)
++                .as_deref()
++                .is_some_and(decode_kde_cut_selection);
++        return Some(FileList { paths, cut });
++    }
++    None
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn list(paths: &[&str], cut: bool) -> FileList {
++        FileList {
++            paths: paths.iter().map(PathBuf::from).collect(),
++            cut,
++        }
++    }
++
++    #[test]
++    fn encodes_copy() {
++        let encoded = encode_file_list(&list(&["/tmp/a b", "/home/u/ü.txt"], false), None).unwrap();
++        assert_eq!(
++            encoded.uri_list,
++            b"file:///tmp/a%20b\r\nfile:///home/u/%C3%BC.txt\r\n".to_vec()
++        );
++        assert_eq!(
++            encoded.gnome_copied_files,
++            b"copy\nfile:///tmp/a%20b\nfile:///home/u/%C3%BC.txt".to_vec()
++        );
++        assert_eq!(encoded.kde_cut_selection, None);
++        assert_eq!(encoded.text, "/tmp/a b\n/home/u/ü.txt".as_bytes().to_vec());
++        assert_eq!(
++            encoded.mime_types(),
++            vec![GNOME_COPIED_FILES_MIME_TYPE, URI_LIST_MIME_TYPE]
++        );
++        assert_eq!(encoded.bytes_for_file_mime(KDE_CUT_SELECTION_MIME_TYPE), None);
++        assert_eq!(encoded.bytes_for_file_mime("text/plain"), None);
++    }
++
++    #[test]
++    fn encodes_cut() {
++        let encoded = encode_file_list(&list(&["/x"], true), Some("custom".into())).unwrap();
++        assert_eq!(encoded.gnome_copied_files, b"cut\nfile:///x".to_vec());
++        assert_eq!(encoded.kde_cut_selection.as_deref(), Some(&b"1"[..]));
++        assert_eq!(encoded.text, b"custom".to_vec());
++        assert_eq!(
++            encoded.bytes_for_file_mime(KDE_CUT_SELECTION_MIME_TYPE),
++            Some(&b"1"[..])
++        );
++        assert!(encoded.mime_types().contains(&KDE_CUT_SELECTION_MIME_TYPE));
++    }
++
++    #[test]
++    fn encode_skips_relative_paths() {
++        assert_eq!(encode_file_list(&list(&["relative"], false), None), None);
++        let encoded = encode_file_list(&list(&["relative", "/abs"], false), None).unwrap();
++        assert_eq!(encoded.uri_list, b"file:///abs\r\n".to_vec());
++    }
++
++    #[test]
++    fn encodes_non_utf8_path() {
++        use std::os::unix::ffi::OsStrExt;
++        let path = PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/\xff"));
++        let encoded = encode_file_list(
++            &FileList {
++                paths: vec![path.clone()],
++                cut: false,
++            },
++            None,
++        )
++        .unwrap();
++        assert_eq!(encoded.uri_list, b"file:///tmp/%FF\r\n".to_vec());
++        assert_eq!(decode_uri_list(&encoded.uri_list), Some(vec![path]));
++    }
++
++    #[test]
++    fn round_trips() {
++        for cut in [false, true] {
++            let original = list(&["/tmp/a b", "/tmp/#hash", "/tmp/100%", "/tmp/new\nline"], cut);
++            let encoded = encode_file_list(&original, None).unwrap();
++            assert_eq!(
++                decode_gnome_copied_files(&encoded.gnome_copied_files),
++                Some(original.clone())
++            );
++            assert_eq!(decode_uri_list(&encoded.uri_list), Some(original.paths.clone()));
++            assert_eq!(
++                encoded
++                    .kde_cut_selection
++                    .as_deref()
++                    .is_some_and(decode_kde_cut_selection),
++                cut
++            );
++        }
++    }
++
++    #[test]
++    fn decodes_gnome_variants() {
++        // Trailing newline, CRLF, localhost host.
++        assert_eq!(
++            decode_gnome_copied_files(b"cut\r\nfile:///a\r\nfile://localhost/b\n"),
++            Some(list(&["/a", "/b"], true))
++        );
++        assert_eq!(decode_gnome_copied_files(b"move\nfile:///a"), None);
++        assert_eq!(decode_gnome_copied_files(b"copy"), None);
++        assert_eq!(decode_gnome_copied_files(b"copy\n"), None);
++        assert_eq!(decode_gnome_copied_files(b""), None);
++    }
++
++    #[test]
++    fn decode_ignores_bad_lines() {
++        let input = b"# comment\r\n\
++            file:///ok\r\n\
++            http://example.com/x\r\n\
++            file://otherhost/share/x\r\n\
++            not a uri\r\n\
++            file:///bad%00nul\r\n\
++            \r\n\
++            file:///ok2\r\n";
++        assert_eq!(
++            decode_uri_list(input),
++            Some(vec![PathBuf::from("/ok"), PathBuf::from("/ok2")])
++        );
++        assert_eq!(decode_uri_list(b"http://example.com/\r\n"), None);
++        assert_eq!(decode_uri_list(b"\xff\xfe"), None);
++        let long = format!("file:///{}", "a".repeat(MAX_PATH_BYTES + 1));
++        assert_eq!(decode_uri_list(long.as_bytes()), None);
++    }
++
++    #[test]
++    fn decode_enforces_limits() {
++        let too_many = "file:///a\n".repeat(MAX_PATHS + 1);
++        assert_eq!(decode_uri_list(too_many.as_bytes()), None);
++        let at_limit = "file:///a\n".repeat(MAX_PATHS);
++        assert_eq!(decode_uri_list(at_limit.as_bytes()).map(|p| p.len()), Some(MAX_PATHS));
++        let too_big = vec![b'#'; MAX_PAYLOAD_BYTES + 1];
++        assert_eq!(decode_uri_list(&too_big), None);
++        assert_eq!(decode_gnome_copied_files(&too_big), None);
++    }
++
++    #[test]
++    fn decodes_kde_cut() {
++        assert!(decode_kde_cut_selection(b"1"));
++        assert!(decode_kde_cut_selection(b"1\n"));
++        assert!(!decode_kde_cut_selection(b"0"));
++        assert!(!decode_kde_cut_selection(b""));
++    }
++
++    #[test]
++    fn read_prefers_gnome_then_uri_list_with_kde_cut() {
++        let offered = |types: &'static [&'static str]| move |m: &str| types.contains(&m);
++        let source = |m: &str| -> Option<Vec<u8>> {
++            Some(match m {
++                GNOME_COPIED_FILES_MIME_TYPE => b"copy\nfile:///g".to_vec(),
++                URI_LIST_MIME_TYPE => b"file:///u\r\n".to_vec(),
++                KDE_CUT_SELECTION_MIME_TYPE => b"1".to_vec(),
++                _ => return None,
++            })
++        };
++        assert_eq!(
++            read_file_list(
++                offered(&[GNOME_COPIED_FILES_MIME_TYPE, URI_LIST_MIME_TYPE]),
++                source
++            ),
++            Some(list(&["/g"], false))
++        );
++        assert_eq!(
++            read_file_list(
++                offered(&[URI_LIST_MIME_TYPE, KDE_CUT_SELECTION_MIME_TYPE]),
++                source
++            ),
++            Some(list(&["/u"], true))
++        );
++        assert_eq!(
++            read_file_list(offered(&[URI_LIST_MIME_TYPE]), source),
++            Some(list(&["/u"], false))
++        );
++        // A malformed gnome payload falls back to the URI list.
++        let bad_gnome = |m: &str| -> Option<Vec<u8>> {
++            match m {
++                GNOME_COPIED_FILES_MIME_TYPE => Some(b"garbage".to_vec()),
++                _ => source(m),
++            }
++        };
++        assert_eq!(
++            read_file_list(
++                offered(&[GNOME_COPIED_FILES_MIME_TYPE, URI_LIST_MIME_TYPE]),
++                bad_gnome
++            ),
++            Some(list(&["/u"], false))
++        );
++        assert_eq!(read_file_list(offered(&["text/plain"]), source), None);
++    }
++
++    #[test]
++    fn item_convention_round_trips() {
++        let copy = item_from_file_list(list(&["/a", "/b"], false), None);
++        assert_eq!(copy.text().as_deref(), Some("/a\n/b"));
++        assert_eq!(file_list_from_item(&copy), Some(list(&["/a", "/b"], false)));
++
++        let cut = item_from_file_list(list(&["/a"], true), Some("source text".into()));
++        assert_eq!(cut.text().as_deref(), Some("source text"));
++        assert_eq!(file_list_from_item(&cut), Some(list(&["/a"], true)));
++        let encoded = encode_item(&cut).unwrap();
++        assert_eq!(encoded.gnome_copied_files, b"cut\nfile:///a".to_vec());
++        assert_eq!(encoded.text, b"source text".to_vec());
++
++        // Plain text and images are not file lists.
++        assert_eq!(file_list_from_item(&ClipboardItem::new_string("/a".into())), None);
++        assert_eq!(
++            encode_item(&ClipboardItem::new_string_with_metadata(
++                "x".into(),
++                CUT_MARKER.into()
++            )),
++            None
++        );
++
++        // An app item with only paths and the marker (empty text) offers the paths as text.
++        let app_item = ClipboardItem {
++            entries: vec![
++                ClipboardEntry::ExternalPaths(ExternalPaths(
++                    [PathBuf::from("/x"), PathBuf::from("/y")].into_iter().collect(),
++                )),
++                ClipboardEntry::String(ClipboardString {
++                    text: String::new(),
++                    metadata: Some(CUT_MARKER.into()),
++                }),
++            ],
++        };
++        let encoded = encode_item(&app_item).unwrap();
++        assert_eq!(encoded.text, b"/x\n/y".to_vec());
++        assert_eq!(encoded.kde_cut_selection.as_deref(), Some(&b"1"[..]));
++    }
++}
+diff -ruN a/src/linux/wayland/client.rs b/src/linux/wayland/client.rs
+--- a/src/linux/wayland/client.rs
++++ b/src/linux/wayland/client.rs
+@@ -562,7 +562,12 @@
+ 
+ impl WaylandClientState {
+     fn consume_startup_activation_token(&mut self, surface: &wl_surface::WlSurface) {
+-        let Some(startup_activation_token) = self.startup_activation_token.take() else {
++        // EVERYFILE PATCH: a token handed over by another process works the same way.
++        let Some(startup_activation_token) = self
++            .startup_activation_token
++            .take()
++            .or_else(crate::linux::take_handed_activation_token)
++        else {
+             return;
+         };
+         let Some(activation) = self.globals.activation.as_ref() else {
+@@ -1433,6 +1438,9 @@
+             token.set_serial(context.serial.as_raw(), &state.wl_seat);
+             token.set_surface(&context.requesting_surface);
+             token.commit();
++        } else if let Some(id) = crate::linux::token_request_id(uri) {
++            // EVERYFILE PATCH: no activation available; the request gets no token.
++            crate::linux::answer_token_request(id, None);
+         } else {
+             let executor = state.common.borrow().background_executor.clone();
+             open_uri_internal(executor, uri, None, state.graphical_environment.clone());
+@@ -1502,6 +1510,10 @@
+             for mime_type in TEXT_MIME_TYPES {
+                 data_source.offer(mime_type.to_string());
+             }
++            // EVERYFILE PATCH: file-list MIME types when the item is a file list.
++            for mime_type in state.clipboard.file_mime_types() {
++                data_source.offer(mime_type.to_string());
++            }
+             data_source.offer(state.clipboard.self_mime());
+             data_device.set_selection(Some(&data_source), serial.as_raw());
+         }
+@@ -1946,9 +1958,11 @@
+             let executor = state.common.borrow().background_executor.clone();
+             let environment = state.graphical_environment.clone();
+             match pending_activation {
+-                PendingActivation::Uri(uri) => {
+-                    open_uri_internal(executor, uri, Some(token), environment)
+-                }
++                PendingActivation::Uri(uri) => match crate::linux::token_request_id(uri) {
++                    // EVERYFILE PATCH: the token was asked for by the app (OPN-6).
++                    Some(id) => crate::linux::answer_token_request(id, Some(token)),
++                    None => open_uri_internal(executor, uri, Some(token), environment),
++                },
+                 PendingActivation::Path(path) => {
+                     reveal_path_internal(executor, path.clone(), Some(token), environment)
+                 }
+diff -ruN a/src/linux/wayland/clipboard.rs b/src/linux/wayland/clipboard.rs
+--- a/src/linux/wayland/clipboard.rs
++++ b/src/linux/wayland/clipboard.rs
+@@ -10,6 +10,7 @@
+ use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
+ use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
+ 
++use crate::linux::file_clipboard::{self, EncodedFileList};
+ use crate::linux::platform::{PIPE_READ_TIMEOUT, read_fd_with_timeout};
+ use gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat, hash};
+ 
+@@ -28,6 +29,8 @@
+ 
+     // Internal clipboard
+     contents: Option<ClipboardItem>,
++    // EVERYFILE PATCH: per-MIME bytes when `contents` is a file list (see file_clipboard.rs).
++    contents_files: Option<EncodedFileList>,
+     primary_contents: Option<ClipboardItem>,
+ 
+     // External clipboard
+@@ -117,6 +120,16 @@
+         Some(ClipboardItem::new_string(result))
+     }
+ 
++    /// EVERYFILE PATCH: a file list offered by another program, with its plain text if any.
++    fn read_file_list(&self, connection: &Connection) -> Option<ClipboardItem> {
++        let list = file_clipboard::read_file_list(
++            |mime_type| self.has_mime_type(mime_type),
++            |mime_type| self.read_bytes(connection, mime_type),
++        )?;
++        let text = self.read_text(connection).and_then(|item| item.text());
++        Some(file_clipboard::item_from_file_list(list, text))
++    }
++
+     fn read_image(&self, connection: &Connection) -> Option<ClipboardItem> {
+         for format in ImageFormat::iter() {
+             let mime_type = format.mime_type();
+@@ -143,6 +156,7 @@
+             self_mime: format!("pid/{}", std::process::id()),
+ 
+             contents: None,
++            contents_files: None,
+             primary_contents: None,
+ 
+             cached_read: None,
+@@ -153,9 +167,20 @@
+     }
+ 
+     pub fn set(&mut self, item: ClipboardItem) {
++        // EVERYFILE PATCH: remember the file-list encoding, if the item is one.
++        self.contents_files = file_clipboard::encode_item(&item);
+         self.contents = Some(item);
+     }
+ 
++    /// EVERYFILE PATCH: extra MIME types to offer for the current contents (empty unless they
++    /// are a file list).
++    pub fn file_mime_types(&self) -> Vec<&'static str> {
++        self.contents_files
++            .as_ref()
++            .map(EncodedFileList::mime_types)
++            .unwrap_or_default()
++    }
++
+     pub fn set_primary(&mut self, item: ClipboardItem) {
+         self.primary_contents = Some(item);
+     }
+@@ -174,7 +199,16 @@
+         self.self_mime.clone()
+     }
+ 
+-    pub fn send(&self, _mime_type: String, fd: OwnedFd) {
++    pub fn send(&self, mime_type: String, fd: OwnedFd) {
++        // EVERYFILE PATCH: a file list answers its file MIME types, and text types with its
++        // plain text (one path per line unless the item carries its own text).
++        if let Some(files) = &self.contents_files {
++            let bytes = files
++                .bytes_for_file_mime(&mime_type)
++                .unwrap_or(&files.text);
++            self.send_bytes(fd, bytes.to_owned());
++            return;
++        }
+         if let Some(text) = self.contents.as_ref().and_then(|contents| contents.text()) {
+             self.send_bytes(fd, text.as_bytes().to_owned());
+         }
+@@ -200,8 +234,11 @@
+             return self.contents.clone();
+         }
+ 
++        // EVERYFILE PATCH: file lists first (gnome-copied-files, else uri-list + kde cut), then
++        // text and images as upstream.
+         let item = offer
+-            .read_text(&self.connection)
++            .read_file_list(&self.connection)
++            .or_else(|| offer.read_text(&self.connection))
+             .or_else(|| offer.read_image(&self.connection))?;
+ 
+         self.cached_read = Some(item.clone());
+diff -ruN a/src/linux/wayland/window.rs b/src/linux/wayland/window.rs
+--- a/src/linux/wayland/window.rs
++++ b/src/linux/wayland/window.rs
+@@ -1910,6 +1910,13 @@
+ 
+     fn activate(&self) {
+         let state = self.borrow();
++        // EVERYFILE PATCH: a token handed over by another process activates directly.
++        if let Some(activation) = &state.globals.activation
++            && let Some(token) = crate::linux::take_handed_activation_token()
++        {
++            activation.activate(token, &state.surface);
++            return;
++        }
+         if let (Some(activation), Some(app_id)) = (&state.globals.activation, state.app_id.clone())
+         {
+             let token = activation.get_activation_token(
+diff -ruN a/src/linux/x11/client.rs b/src/linux/x11/client.rs
+--- a/src/linux/x11/client.rs
++++ b/src/linux/x11/client.rs
+@@ -1848,6 +1848,20 @@
+ 
+     pub(crate) fn write_to_clipboard(&self, item: gpui::ClipboardItem) {
+         let mut state = self.0.borrow_mut();
++        // EVERYFILE PATCH: a file list is offered with file-manager MIME types.
++        if let Some(files) = crate::linux::file_clipboard::encode_item(&item) {
++            state
++                .clipboard
++                .set_files(
++                    files,
++                    clipboard::ClipboardKind::Clipboard,
++                    clipboard::WaitConfig::None,
++                )
++                .context("X11: Failed to write file list to clipboard (clipboard)")
++                .log_with_level(log::Level::Debug);
++            state.clipboard_item.replace(item);
++            return;
++        }
+         state
+             .clipboard
+             .set_text(
+@@ -1879,6 +1893,13 @@
+         {
+             return state.clipboard_item.clone();
+         }
++        // EVERYFILE PATCH: file lists from other programs first, then text or images.
++        if let Some(item) = state
++            .clipboard
++            .get_file_list(clipboard::ClipboardKind::Clipboard)
++        {
++            return Some(item);
++        }
+         state
+             .clipboard
+             .get_any(clipboard::ClipboardKind::Clipboard)
+diff -ruN a/src/linux/x11/clipboard.rs b/src/linux/x11/clipboard.rs
+--- a/src/linux/x11/clipboard.rs
++++ b/src/linux/x11/clipboard.rs
+@@ -47,6 +47,7 @@
+     wrapper::ConnectionExt as _,
+ };
+ 
++use crate::linux::file_clipboard::{self, EncodedFileList};
+ use gpui::{ClipboardItem, Image, ImageFormat, hash};
+ use gpui_util::collections::FxHashMap;
+ use strum::IntoEnumIterator;
+@@ -79,7 +80,10 @@
+         TEXT_MIME_UNKNOWN: b"text/plain",
+ 
+         // HTML: b"text/html",
+-        // URI_LIST: b"text/uri-list",
++        // EVERYFILE PATCH: file lists (see file_clipboard.rs).
++        URI_LIST: b"text/uri-list",
++        GNOME_COPIED_FILES: b"x-special/gnome-copied-files",
++        KDE_CUT_SELECTION: b"application/x-kde-cutselection",
+ 
+         PNG__MIME: ImageFormat::mime_type(ImageFormat::Png ).as_bytes(),
+         JPEG_MIME: ImageFormat::mime_type(ImageFormat::Jpeg).as_bytes(),
+@@ -995,6 +999,74 @@
+         self.inner.write(data, selection, wait)
+     }
+ 
++    /// EVERYFILE PATCH: offers a file list as plain text (`UTF8_STRING`), `text/uri-list`,
++    /// `x-special/gnome-copied-files` and, for a cut, `application/x-kde-cutselection`.
++    pub(crate) fn set_files(
++        &self,
++        files: EncodedFileList,
++        selection: ClipboardKind,
++        wait: WaitConfig,
++    ) -> Result<()> {
++        let atoms = &self.inner.atoms;
++        let mut data = vec![
++            ClipboardData {
++                bytes: files.text,
++                format: atoms.UTF8_STRING,
++            },
++            ClipboardData {
++                bytes: files.gnome_copied_files,
++                format: atoms.GNOME_COPIED_FILES,
++            },
++            ClipboardData {
++                bytes: files.uri_list,
++                format: atoms.URI_LIST,
++            },
++        ];
++        if let Some(bytes) = files.kde_cut_selection {
++            data.push(ClipboardData {
++                bytes,
++                format: atoms.KDE_CUT_SELECTION,
++            });
++        }
++        self.inner.write(data, selection, wait)
++    }
++
++    /// EVERYFILE PATCH: reads a file list owned by another program, or `None` when the owner
++    /// offers none (callers then fall back to `get_any`). Uses one reader connection for the
++    /// TARGETS query and the few conversions needed.
++    pub(crate) fn get_file_list(&self, selection: ClipboardKind) -> Option<ClipboardItem> {
++        let inner = &self.inner;
++        let atoms = &inner.atoms;
++        let reader = XContext::new(&inner.display).ok()?;
++        let targets = match inner.read_single(&reader, selection, atoms.TARGETS) {
++            Ok(data) if data.format == atoms.ATOM => Inner::parse_formats(&data.bytes),
++            _ => return None,
++        };
++        let atom_for = |mime_type: &str| match mime_type {
++            file_clipboard::GNOME_COPIED_FILES_MIME_TYPE => Some(atoms.GNOME_COPIED_FILES),
++            file_clipboard::URI_LIST_MIME_TYPE => Some(atoms.URI_LIST),
++            file_clipboard::KDE_CUT_SELECTION_MIME_TYPE => Some(atoms.KDE_CUT_SELECTION),
++            _ => None,
++        };
++        let read = |atom: Atom| match inner.read_single(&reader, selection, atom) {
++            Ok(data) => Some(data.bytes),
++            Err(err) => {
++                log::debug!("X11: reading {} failed: {err}", inner.atom_name(atom));
++                None
++            }
++        };
++        let list = file_clipboard::read_file_list(
++            |mime_type| atom_for(mime_type).is_some_and(|atom| targets.contains(&atom)),
++            |mime_type| read(atom_for(mime_type)?),
++        )?;
++        let text = [atoms.UTF8_STRING, atoms.UTF8_MIME_0, atoms.UTF8_MIME_1]
++            .into_iter()
++            .find(|atom| targets.contains(atom))
++            .and_then(read)
++            .and_then(|bytes| String::from_utf8(bytes).ok());
++        Some(file_clipboard::item_from_file_list(list, text))
++    }
++
+     fn image_format_atom(&self, format: ImageFormat) -> Atom {
+         match format {
+             ImageFormat::Png => self.inner.atoms.PNG__MIME,
+diff -ruN a/src/linux.rs b/src/linux.rs
+--- a/src/linux.rs
++++ b/src/linux.rs
+@@ -1,5 +1,8 @@
+ mod dispatcher;
+ mod display_connection;
++// EVERYFILE PATCH: file lists on the clipboard (see EVERYFILE-PATCH.md).
++#[cfg(any(feature = "wayland", feature = "x11"))]
++mod file_clipboard;
+ mod headless;
+ mod keyboard;
+ mod platform;
+@@ -17,6 +20,62 @@
+ mod xdg_desktop_portal;
+ 
+ pub use dispatcher::*;
++
++// EVERYFILE PATCH: an XDG activation token received from another process (a second launch
++// of the app, or the StartupId of a D-Bus FileManager1 call). The next window opened, or the
++// next window activated, uses it instead of the startup token or a token of its own, so the
++// compositor lets it take focus. Only Wayland uses it; it is ignored on X11.
++static HANDED_ACTIVATION_TOKEN: parking_lot::Mutex<Option<String>> =
++    parking_lot::Mutex::new(None);
++
++/// Hands the app a token for its next window to open or activate (EVERYFILE PATCH).
++pub fn hand_activation_token(token: String) {
++    *HANDED_ACTIVATION_TOKEN.lock() = (!token.is_empty()).then_some(token);
++}
++
++#[allow(dead_code)]
++pub(crate) fn take_handed_activation_token() -> Option<String> {
++    HANDED_ACTIVATION_TOKEN.lock().take()
++}
++
++// EVERYFILE PATCH: tokens for programs the app starts itself (TRD OPN-6). The app passes the
++// URL from `activation_token_request` to `App::open_url`; on Wayland the token GPUI requests
++// for that "URL" is sent to the receiver instead of opening anything. Elsewhere, or when the
++// compositor gives none, the sender is dropped and nothing is opened either.
++const TOKEN_REQUEST_SCHEME: &str = "x-everyfile-token:";
++static TOKEN_REQUESTS: parking_lot::Mutex<Vec<(u64, std::sync::mpsc::Sender<String>)>> =
++    parking_lot::Mutex::new(Vec::new());
++static NEXT_TOKEN_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
++
++/// A URL to pass to `App::open_url`, and where the activation token for it arrives
++/// (EVERYFILE PATCH).
++pub fn activation_token_request() -> (String, std::sync::mpsc::Receiver<String>) {
++    let id = NEXT_TOKEN_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++    let (tx, rx) = std::sync::mpsc::channel();
++    let mut waiting = TOKEN_REQUESTS.lock();
++    // Requests nobody answered (no Wayland, no recent input) are not kept for long.
++    if waiting.len() > 64 {
++        waiting.remove(0);
++    }
++    waiting.push((id, tx));
++    (format!("{TOKEN_REQUEST_SCHEME}{id}"), rx)
++}
++
++/// The request id in a URL from `activation_token_request`, if it is one.
++pub(crate) fn token_request_id(uri: &str) -> Option<u64> {
++    uri.strip_prefix(TOKEN_REQUEST_SCHEME)?.parse().ok()
++}
++
++/// Answers a token request; `None` drops it.
++pub(crate) fn answer_token_request(id: u64, token: Option<String>) {
++    let mut waiting = TOKEN_REQUESTS.lock();
++    if let Some(ix) = waiting.iter().position(|(i, _)| *i == id) {
++        let (_, tx) = waiting.remove(ix);
++        if let Some(t) = token {
++            let _ = tx.send(t);
++        }
++    }
++}
+ pub(crate) use display_connection::{Backend, DisplayConnection, select_backend};
+ pub(crate) use headless::*;
+ pub(crate) use keyboard::*;

@@ -1,0 +1,20 @@
+[package]
+name = "everyfile-fs"
+description = "Everyfile's file-system layer: live folder listing, watching, file types, devices, user folders, file operations, trash (no GUI)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+everyfile-archive = { path = "../everyfile-archive" }
+everyfile-core = { path = "../everyfile-core" }
+rustix = { version = "1.1.6", features = ["fs", "process", "event"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+log = "0.4"
+
+[dev-dependencies]
+tempfile = "3"
+rustix = { version = "1.1.6", features = ["fs", "process", "net"] }

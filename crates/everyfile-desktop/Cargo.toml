@@ -1,0 +1,20 @@
+[package]
+name = "everyfile-desktop"
+description = "Everyfile's desktop applications layer: desktop entries, MIME associations, Open with, launching (no GUI)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+log = "0.4"
+# setsid for detached launches (TRD OPN-3).
+rustix = { version = "1.1.6", features = ["process"] }
+# org.freedesktop.Application for DBusActivatable entries (TRD OPN-7); async-io only, never
+# tokio (TRD 7.5); the blocking API is used from the launcher's own thread.
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+
+[dev-dependencies]
+tempfile = "3"

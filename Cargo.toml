@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/everyfile-core",
+    "crates/everyfile-fs",
+    "crates/everyfile",
+    "crates/ew",
+    "crates/everyfile-desktop",
+    "crates/everyfile-system",
+    "crates/everyfile-archive",
+    "crates/everyfile-watchd",
+]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.95"
+authors = ["Ilya Tegmark"]
+repository = "https://github.com/itegmark/everyfile"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+debug = "line-tables-only"
+
+# GPUI is large; keep dev builds usable.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+# EVERYFILE PATCH (TRD DND-2, T7, R3, OPN-6): GPUI's Linux backend with file lists on the
+# clipboard and activation tokens.
+# See vendor/gpui_platform_linux/EVERYFILE-PATCH.md before upgrading GPUI.
+[patch.crates-io]
+gpui_platform_linux = { path = "vendor/gpui_platform_linux" }

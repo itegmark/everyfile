@@ -1,0 +1,78 @@
+# Everyfile's optional change watcher (TRD 7.6, SEC-3, SEC-5, R8).
+#
+# Tells the Everyfile app which of the folders it registered changed, so its search index
+# stays current without rescans. It never sends file names or paths.
+#
+# Install (as root):
+#   cargo build --release -p everyfile-watchd
+#   install -Dm755 target/release/everyfile-watchd /usr/local/libexec/everyfile-watchd
+#   install -Dm644 crates/everyfile-watchd/everyfile-watchd.service \
+#       /etc/systemd/system/everyfile-watchd.service
+#   systemctl daemon-reload
+#   systemctl enable --now everyfile-watchd
+# Check:   systemctl status everyfile-watchd; journalctl -u everyfile-watchd
+# Remove:  systemctl disable --now everyfile-watchd, then delete the two files.
+
+[Unit]
+Description=Everyfile folder change watcher (fanotify)
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/libexec/everyfile-watchd --socket /run/everyfile-watchd/watchd.sock
+Restart=on-failure
+RestartSec=2s
+
+# Identity: a throwaway system user that holds CAP_SYS_ADMIN and nothing else, the
+# capability fanotify file system marks need (SEC-5). It needs no file access of its own:
+# it identifies and marks folders through descriptors its clients pass in, falling back to
+# a readable mount point of the same file system.
+DynamicUser=yes
+AmbientCapabilities=CAP_SYS_ADMIN
+CapabilityBoundingSet=CAP_SYS_ADMIN
+NoNewPrivileges=yes
+
+# The socket lives in /run/everyfile-watchd (0755); the service makes the socket itself
+# 0666, so every local user can connect. Peers are told apart with SO_PEERCRED.
+RuntimeDirectory=everyfile-watchd
+RuntimeDirectoryMode=0755
+
+# A read-only view of the file system.
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+
+# No network: Unix sockets only.
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+
+# Everything else it does not need.
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+UMask=0077
+SystemCallArchitectures=native
+SystemCallFilter=@system-service fanotify_init fanotify_mark name_to_handle_at
+SystemCallErrorNumber=EPERM
+
+# Resource bounds on top of the service's own limits (SEC-3): one thread, few descriptors
+# (each passed descriptor is closed at once), bounded memory.
+TasksMax=4
+LimitNOFILE=1024
+MemoryMax=1G
+
+[Install]
+WantedBy=multi-user.target

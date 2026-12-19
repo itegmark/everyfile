@@ -1,0 +1,22 @@
+[Desktop Entry]
+Type=Application
+Name=Everyfile
+GenericName=File Explorer
+Comment=Browse your files and find any of them by name, instantly
+Exec=everyfile %U
+Icon=io.github.itegmark.Everyfile
+Terminal=false
+Categories=System;FileTools;FileManager;
+Keywords=files;folders;explorer;search;find;locate;filename;
+MimeType=inode/directory;
+StartupWMClass=io.github.itegmark.Everyfile
+StartupNotify=true
+Actions=search;new-window;
+
+[Desktop Action search]
+Name=Search everywhere
+Exec=everyfile --search ""
+
+[Desktop Action new-window]
+Name=New window
+Exec=everyfile --new-window
