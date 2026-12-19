@@ -1,0 +1,86 @@
+# Installs the published packages of a release on clean systems and runs them: the .deb on
+# Debian and Ubuntu, the .rpm on Fedora, the AUR PKGBUILD on Arch Linux, the tarball's
+# install.sh, and the Homebrew formula. Runs after each release, or by hand for a version.
+name: Packages
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to test, without the v (default: Cargo.toml's)"
+        required: false
+env:
+  BASE: https://github.com/itegmark/everyfile/releases/download
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      v: ${{ steps.v.outputs.v }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        run: |
+          v="${{ inputs.version }}"
+          [ -n "$v" ] || v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          echo "v=$v" >> "$GITHUB_OUTPUT"
+  deb:
+    needs: version
+    strategy:
+      matrix:
+        image: ["debian:trixie", "ubuntu:24.04"]
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    steps:
+      - run: |
+          v=${{ needs.version.outputs.v }}
+          apt-get update && apt-get install -y curl ca-certificates
+          curl -fsSLO "$BASE/v$v/everyfile_${v}_amd64.deb"
+          apt-get install -y "./everyfile_${v}_amd64.deb"
+          everyfile --version | grep -q "$v"
+          ew --help >/dev/null
+          test -x /usr/libexec/everyfile/everyfile-watchd
+  rpm:
+    needs: version
+    runs-on: ubuntu-24.04
+    container: fedora:latest
+    steps:
+      - run: |
+          v=${{ needs.version.outputs.v }}
+          curl -fsSLO "$BASE/v$v/everyfile-$v-1.x86_64.rpm"
+          dnf install -y "./everyfile-$v-1.x86_64.rpm"
+          everyfile --version | grep -q "$v"
+          ew --help >/dev/null
+  arch:
+    needs: version
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          pacman -Syu --noconfirm --needed base-devel
+          useradd -m builder
+          echo "builder ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/builder
+          cp packaging/aur/everyfile-bin/PKGBUILD /home/builder/ && chown builder /home/builder/PKGBUILD
+          su builder -c "cd ~ && makepkg -si --noconfirm"
+          everyfile --version | grep -q "${{ needs.version.outputs.v }}"
+          ew --help >/dev/null
+  tarball:
+    needs: version
+    runs-on: ubuntu-24.04
+    steps:
+      - run: |
+          v=${{ needs.version.outputs.v }}
+          curl -fsSLO "$BASE/v$v/everyfile-$v-x86_64-linux.tar.gz"
+          tar xzf "everyfile-$v-x86_64-linux.tar.gz"
+          "everyfile-$v-x86_64-linux/install.sh" "$HOME/.local"
+          "$HOME/.local/bin/everyfile" --version | grep -q "$v"
+  homebrew:
+    needs: version
+    runs-on: ubuntu-24.04
+    steps:
+      - run: |
+          eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          brew install itegmark/tap/everyfile
+          everyfile --version | grep -q "${{ needs.version.outputs.v }}"
+          brew test everyfile

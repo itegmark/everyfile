@@ -1,0 +1,30 @@
+# Maintainer: Ilya Tegmark <1183629+itegmark@users.noreply.github.com>
+pkgname=everyfile-bin
+pkgver=0.3.0
+pkgrel=1
+pkgdesc="File explorer with instant whole-disk search"
+arch=('x86_64' 'aarch64')
+url="https://github.com/itegmark/everyfile"
+license=('Apache-2.0')
+depends=('glibc' 'gcc-libs' 'fontconfig' 'freetype2' 'libxkbcommon' 'libxkbcommon-x11'
+         'libxcb' 'wayland' 'vulkan-icd-loader')
+optdepends=('udisks2: mount and eject drives'
+            'xdg-utils: open files in other apps'
+            'vulkan-driver: GPU rendering')
+provides=('everyfile')
+conflicts=('everyfile')
+source_x86_64=("$url/releases/download/v$pkgver/everyfile-$pkgver-x86_64-linux.tar.gz")
+source_aarch64=("$url/releases/download/v$pkgver/everyfile-$pkgver-aarch64-linux.tar.gz")
+sha256sums_x86_64=('84486896e25c835839efa829e4c4df5ea8884c4c1df26b655e3816b85019b69e')
+sha256sums_aarch64=('076a08cf337beb76bf9539b3845622d434aefc4ec00c7a9b46ba194f28269ef9')
+
+package() {
+  cd "everyfile-$pkgver-$CARCH-linux"
+  local f
+  for f in $(find bin libexec lib share -type f); do
+    if [ -x "$f" ]; then install -Dm755 "$f" "$pkgdir/usr/$f"; else install -Dm644 "$f" "$pkgdir/usr/$f"; fi
+  done
+  sed -i 's|^ExecStart=[^ ]*|ExecStart=/usr/libexec/everyfile/everyfile-watchd|' \
+    "$pkgdir/usr/lib/systemd/system/everyfile-watchd.service"
+  install -Dm644 share/doc/everyfile/LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
