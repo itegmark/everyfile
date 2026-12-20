@@ -194,6 +194,12 @@ impl Worker {
     /// Connects to the change service if it runs, and registers every indexed directory
     /// (those already registered are skipped).
     fn watch_all(&mut self) {
+        // A screenshot never talks to the system's change service: the picture must not
+        // depend on what runs on the machine that takes it (TRD TEST-6).
+        #[cfg(feature = "screenshot")]
+        if crate::shot::active() {
+            return;
+        }
         if self.watcher.is_none() {
             let back = self.back.clone();
             match Watcher::start(DEFAULT_SOCKET, WatcherOptions::default(), move |ev| {

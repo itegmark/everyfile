@@ -914,14 +914,16 @@ impl Explorer {
                     .label("View")
                     .dropdown_menu(view_menu),
             )
-            .child(div().flex_1())
+            .child(sep())
+            // Directly after View, where Windows 11 has "See more" (WIN-4). At the far edge
+            // of the window, away from every other command, the three dots were overlooked.
             .child(
                 Button::new("cmd-more")
                     .ghost()
                     .small()
                     .icon(IconName::Ellipsis)
-                    .tooltip("More")
-                    .dropdown_menu_with_anchor(Anchor::TopRight, more_menu),
+                    .tooltip("More: undo, shortcuts, settings")
+                    .dropdown_menu(more_menu),
             )
             .into_any_element()
     }

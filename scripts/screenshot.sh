@@ -72,12 +72,13 @@ find "$h" -mindepth 1 | sort | while read -r f; do
   i=$((i + 1)); touch -d "2026-12-$(( (i % 18) + 1 )) $(( i % 24 )):$(( (i * 7) % 60 ))" "$f"
 done
 
-shoot() { # name theme density args... (DO=state picks an M2 view)
+shoot() { # name theme density args... (DO=state picks an M2 view; ANSWERS: see below)
   name=$1 theme=$2 density=$3; shift 3
   printf 'theme = "%s"\ndensity = "%s"\nrestore_tabs = false\n' "$theme" "$density" > "$h/.config/everyfile/settings.toml"
   rm -rf "$h/.local/state/everyfile"
   (cd "$h" && env -u XDG_CONFIG_HOME -u XDG_CACHE_HOME -u XDG_STATE_HOME -u XDG_DATA_HOME \
-    HOME="$h" EVERYFILE_SCREENSHOT="$out/$name.png" EVERYFILE_SCREENSHOT_DO="${DO:-}" "$bin" "$@")
+    HOME="$h" EVERYFILE_SCREENSHOT="$out/$name.png" EVERYFILE_SCREENSHOT_DO="${DO:-}" \
+    EVERYFILE_SCREENSHOT_ANSWERS="${ANSWERS:-}" "$bin" "$@")
   echo "$out/$name.png"
 }
 shoot folder-palenight palenight compact "$h/Documents"
@@ -92,4 +93,18 @@ DO=progress shoot after-copy-palenight palenight compact "$h/Desktop"
 DO=group shoot group-type-blueberry blueberry compact "$h/Documents"
 DO=group-date shoot group-date-palenight palenight compact "$h/Downloads"
 DO=devices shoot devices-palenight palenight compact "$h"
+DO=settings shoot settings-palenight palenight compact "$h"
 DO=extract shoot extract-palenight palenight compact "$h/Downloads"
+# What another app's "Show in folder" asks for (CLI-6): a folder selected in its parent.
+DO= shoot select-palenight palenight compact --select "$h/Documents/Contracts"
+# Settings where Everyfile is the default file manager (CLI-4): the files the button
+# writes, in the demo home. ANSWERS names who holds "Show in folder" in the picture, since
+# a render never asks the real session: Everyfile, or a desktop's own file manager.
+mkdir -p "$h/.local/share/applications" "$h/.local/share/dbus-1/services"
+printf '[Desktop Entry]\nType=Application\nName=Everyfile\nExec=everyfile %%U\nMimeType=inode/directory;\n' \
+  > "$h/.local/share/applications/io.github.itegmark.Everyfile.desktop"
+printf '[Default Applications]\ninode/directory=io.github.itegmark.Everyfile.desktop;\n' > "$h/.config/mimeapps.list"
+printf '# Written by Everyfile (Settings, make default file manager).\n[D-BUS Service]\nName=org.freedesktop.FileManager1\nExec=/usr/bin/everyfile --dbus-service\n' \
+  > "$h/.local/share/dbus-1/services/org.freedesktop.FileManager1.service"
+DO=settings ANSWERS=everyfile shoot settings-default-palenight palenight compact "$h"
+DO=settings ANSWERS=other shoot settings-default-waiting-blueberry blueberry compact "$h"

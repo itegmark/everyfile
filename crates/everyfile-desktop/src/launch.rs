@@ -161,11 +161,33 @@ pub fn open_terminal(
 /// never stays a zombie. Returns once the program has been executed, so a missing program is
 /// an error here.
 pub fn spawn_detached(plan: &Plan, activation_token: Option<&str>) -> io::Result<()> {
+    spawn(plan, activation_token, Stdio::null()).map(|_| ())
+}
+
+/// Starts one of Everyfile's own processes (its background service, or a window for a
+/// request that service received) the way [`spawn_detached`] starts apps, and returns the
+/// new process's ID. With `keep_stderr` the process writes its log lines where this one
+/// does. Do not keep it for a process that outlives this one's window: whoever started
+/// the app with its output in a pipe would wait for that pipe to close.
+pub fn spawn_service(
+    plan: &Plan,
+    activation_token: Option<&str>,
+    keep_stderr: bool,
+) -> io::Result<u32> {
+    let stderr = if keep_stderr {
+        Stdio::inherit()
+    } else {
+        Stdio::null()
+    };
+    spawn(plan, activation_token, stderr)
+}
+
+fn spawn(plan: &Plan, activation_token: Option<&str>, stderr: Stdio) -> io::Result<u32> {
     let mut cmd = Command::new(&plan.program);
     cmd.args(&plan.args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(stderr);
     if let Some(dir) = &plan.cwd {
         cmd.current_dir(dir);
     }
@@ -188,6 +210,7 @@ pub fn spawn_detached(plan: &Plan, activation_token: Option<&str>) -> io::Result
         });
     }
     let mut child = cmd.spawn()?;
+    let pid = child.id();
     log::info!("started {}", describe(&plan.program, &plan.args));
     std::thread::Builder::new()
         .name("everyfile-reap".into())
@@ -195,7 +218,7 @@ pub fn spawn_detached(plan: &Plan, activation_token: Option<&str>) -> io::Result
         .spawn(move || {
             let _ = child.wait();
         })?;
-    Ok(())
+    Ok(pid)
 }
 
 /// Calls `org.freedesktop.Application` on the session bus, which starts the app if needed.

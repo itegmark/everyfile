@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+- The "…" menu (undo, shortcuts, Settings, About) sits directly after View in the command
+  bar. At the window's far right edge it was too easy to overlook.
+- Settings shows which theme and row height are chosen.
+- "Show in folder" and "Open containing folder" in other apps open Everyfile when it is
+  the default file manager, also on COSMIC, where the desktop's own file manager used to
+  answer them. A background service without a window (`everyfile --dbus-service`) holds
+  `org.freedesktop.FileManager1` from login on; "Make Everyfile the default" in Settings
+  installs its login entry and starts it, "Stop being the default" removes both. If
+  Everyfile already is your default file manager, the next start adds the login entry.
+- Settings says who answers "Show in folder" in the current session.
+- New on the command line: `--select PATH` opens PATH's folder with PATH selected,
+  `--properties PATH` also shows its properties, `--folder PATH` opens PATH as a folder.
+- Fixed: started where no display is set, Everyfile stayed behind as a process with a
+  window nobody could see. It now says so and ends; a second start still hands its
+  request to the running app.
+- Fixed: a warning written after the terminal that started Everyfile was closed could
+  stop one of its threads.
+
 ## 0.3.0 — 2026-12-20
 
 First public release, under the name Everyfile (it was developed as Everywhere).

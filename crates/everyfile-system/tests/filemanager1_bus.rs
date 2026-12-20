@@ -6,9 +6,11 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use everyfile_system::filemanager1::{BUS_NAME, OBJECT_PATH};
-use everyfile_system::{FileManager1, FmRequest};
-use zbus::blocking::Connection;
+use everyfile_system::filemanager1::{
+    BUS_NAME, Connection, OBJECT_PATH, ask_to_quit, bus_at, claimants_on, hold, own_program,
+    owner_on,
+};
+use everyfile_system::{Claim, FileManager1, FmRequest, HoldEnd};
 use zbus::fdo::{RequestNameFlags, RequestNameReply};
 
 const IFACE: &str = "org.freedesktop.FileManager1";
@@ -24,7 +26,7 @@ fn delivers_validated_requests() {
         return;
     };
     let (tx, rx) = mpsc::channel();
-    let fm = FileManager1::at_address(&bus.address, move |r| {
+    let fm = FileManager1::at_address(&bus.address, Claim::IfFree, move |r| {
         let _ = tx.send(r);
     })
     .unwrap();
@@ -129,7 +131,7 @@ fn never_replaces_another_owner() {
     assert_eq!(reply, RequestNameReply::PrimaryOwner);
 
     let (tx, rx) = mpsc::channel();
-    let fm = FileManager1::at_address(&bus.address, move |r| {
+    let fm = FileManager1::at_address(&bus.address, Claim::IfFree, move |r| {
         let _ = tx.send(r);
     })
     .unwrap();
@@ -155,7 +157,7 @@ fn gives_the_name_back_on_drop() {
     let Some(bus) = common::private_bus() else {
         return;
     };
-    let fm = FileManager1::at_address(&bus.address, |_| {}).unwrap();
+    let fm = FileManager1::at_address(&bus.address, Claim::IfFree, |_| {}).unwrap();
     assert!(fm.name_acquired());
     drop(fm);
     let next = zbus::blocking::connection::Builder::address(bus.address.as_str())
@@ -166,4 +168,218 @@ fn gives_the_name_back_on_drop() {
         .request_name_with_flags(BUS_NAME, RequestNameFlags::DoNotQueue.into())
         .unwrap();
     assert_eq!(reply, RequestNameReply::PrimaryOwner);
+}
+
+/// Waits until `f` holds, for at most five seconds.
+fn eventually(mut f: impl FnMut() -> bool) -> bool {
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < until {
+        if f() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+/// A stand-in for COSMIC's `cosmic-files-applet`, which takes the name at login. It asks
+/// the way that program does: through zbus's connection builder, so with zbus's default
+/// flags (`AllowReplacement | ReplaceExisting | DoNotQueue`). `None` when it is refused.
+fn desktops_helper(address: &str) -> Option<Connection> {
+    zbus::blocking::connection::Builder::address(address)
+        .unwrap()
+        .name(BUS_NAME)
+        .unwrap()
+        .build()
+        .ok()
+}
+
+/// `RequestName` with the flags as a plain number (0: wait in the queue, do not allow
+/// replacement, replace nobody), and the bus's reply code.
+fn raw_request(conn: &Connection, flags: u32) -> u32 {
+    conn.call_method(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        Some("org.freedesktop.DBus"),
+        "RequestName",
+        &(BUS_NAME, flags),
+    )
+    .unwrap()
+    .body()
+    .deserialize()
+    .unwrap()
+}
+
+/// Gives the name up, as the bus does for a program that exits.
+fn raw_release(conn: &Connection) {
+    conn.call_method(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        Some("org.freedesktop.DBus"),
+        "ReleaseName",
+        &(BUS_NAME,),
+    )
+    .unwrap();
+}
+
+fn unique(conn: &Connection) -> String {
+    conn.unique_name().unwrap().to_string()
+}
+
+fn queue(conn: &Connection) -> Vec<String> {
+    claimants_on(conn).into_iter().map(|o| o.bus_name).collect()
+}
+
+#[test]
+fn takes_the_name_from_an_owner_that_allows_replacement() {
+    let Some(bus) = common::private_bus() else {
+        return;
+    };
+    // COSMIC's helper was first at login: it has the name.
+    let desktop = desktops_helper(&bus.address).expect("the free name");
+    assert_eq!(queue(&desktop), vec![unique(&desktop)]);
+
+    let (tx, rx) = mpsc::channel();
+    let fm = FileManager1::at_address(&bus.address, Claim::Replace, move |r| {
+        let _ = tx.send(r);
+    })
+    .unwrap();
+    assert!(fm.name_acquired() && fm.owns_name());
+    let owner = owner_on(&desktop).unwrap();
+    assert_eq!(owner.pid, std::process::id());
+    assert_eq!(owner.program, own_program());
+    assert_eq!(owner.bus_name, unique(fm.connection()));
+    // The helper asked without queueing, so it is not waiting to get the name back.
+    assert_eq!(queue(&desktop), vec![unique(fm.connection())]);
+
+    // What other programs send to the well-known name now arrives here.
+    call(&desktop, BUS_NAME, "ShowItems", &["file:///srv/x"], "").unwrap();
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        FmRequest::ShowItems {
+            paths: vec![PathBuf::from("/srv/x")],
+            startup_id: String::new()
+        }
+    );
+
+    // The helper starts again (the session restarts it): it is refused, and stays refused
+    // with every flag it could set.
+    assert!(desktops_helper(&bus.address).is_none());
+    assert_eq!(raw_request(&desktop, 7), 3, "Exists");
+    assert!(fm.owns_name());
+}
+
+#[test]
+fn first_at_login_keeps_the_name() {
+    let Some(bus) = common::private_bus() else {
+        return;
+    };
+    // Started before the desktop's helper: the name is ours, and its request fails.
+    let fm = FileManager1::at_address(&bus.address, Claim::Replace, |_| {}).unwrap();
+    assert!(fm.name_acquired() && fm.owns_name());
+    assert!(desktops_helper(&bus.address).is_none());
+    assert!(fm.owns_name());
+}
+
+#[test]
+fn waits_behind_an_owner_that_refuses_replacement() {
+    let Some(bus) = common::private_bus() else {
+        return;
+    };
+    // A file manager that asked without `AllowReplacement` keeps the name.
+    let other = bus_at(&bus.address).unwrap();
+    assert_eq!(raw_request(&other, 0), 1, "PrimaryOwner");
+
+    let (tx, rx) = mpsc::channel();
+    let fm = FileManager1::at_address(&bus.address, Claim::Replace, move |r| {
+        let _ = tx.send(r);
+    })
+    .unwrap();
+    assert!(!fm.name_acquired() && !fm.owns_name());
+    assert_eq!(queue(&other), vec![unique(&other), unique(fm.connection())]);
+    // Still reachable on its unique name meanwhile.
+    call(
+        &other,
+        &unique(fm.connection()),
+        "ShowFolders",
+        &["file:///"],
+        "",
+    )
+    .unwrap();
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(5)).unwrap().paths(),
+        &[PathBuf::from("/")]
+    );
+
+    // That file manager closes: the name comes to the one waiting, which then keeps it.
+    raw_release(&other);
+    assert!(eventually(|| fm.owns_name()));
+    assert!(desktops_helper(&bus.address).is_none());
+    assert_eq!(raw_request(&other, 2), 2, "InQueue: not replaced");
+    assert!(fm.owns_name());
+
+    // Dropping the service leaves nothing of it on the bus.
+    raw_release(&other);
+    drop(fm);
+    assert!(eventually(|| owner_on(&other).is_none()));
+}
+
+#[test]
+fn background_service_serves_until_asked_to_quit() {
+    let Some(bus) = common::private_bus() else {
+        return;
+    };
+    let desktop = desktops_helper(&bus.address).expect("the free name");
+    let me = own_program();
+    assert!(!me.is_empty());
+
+    let (tx, rx) = mpsc::channel();
+    let service = {
+        let (conn, me) = (bus_at(&bus.address).unwrap(), me.clone());
+        std::thread::spawn(move || {
+            hold(conn, &me, move |r| {
+                let _ = tx.send(r);
+            })
+        })
+    };
+    assert!(eventually(|| {
+        owner_on(&desktop).is_some_and(|o| o.bus_name != unique(&desktop))
+    }));
+    let holder = owner_on(&desktop).unwrap().bus_name;
+    call(&desktop, BUS_NAME, "ShowFolders", &["file:///srv"], "tok").unwrap();
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        FmRequest::ShowFolders {
+            paths: vec![PathBuf::from("/srv")],
+            startup_id: "tok".into()
+        }
+    );
+
+    // A second one started while the first serves steps aside and leaves the name alone.
+    let second = hold(bus_at(&bus.address).unwrap(), &me, |_| {}).unwrap();
+    assert_eq!(second, HoldEnd::AnotherServes);
+    assert!(eventually(|| queue(&desktop) == vec![holder.clone()]));
+
+    // Only services of the named program are asked; this one ends and frees the name.
+    assert_eq!(ask_to_quit(&desktop, "some-other-file-manager"), 0);
+    assert_eq!(owner_on(&desktop).unwrap().bus_name, holder);
+    assert_eq!(ask_to_quit(&desktop, &me), 1);
+    assert_eq!(service.join().unwrap().unwrap(), HoldEnd::Quit);
+    assert!(eventually(|| owner_on(&desktop).is_none()));
+}
+
+#[test]
+fn background_service_ends_with_the_bus() {
+    let Some(bus) = common::private_bus() else {
+        return;
+    };
+    let probe = bus_at(&bus.address).unwrap();
+    let service = {
+        let conn = bus_at(&bus.address).unwrap();
+        std::thread::spawn(move || hold(conn, &own_program(), |_| {}))
+    };
+    assert!(eventually(|| owner_on(&probe).is_some()));
+    // The session ends: its bus goes away.
+    drop(bus);
+    assert_eq!(service.join().unwrap().unwrap(), HoldEnd::BusGone);
 }

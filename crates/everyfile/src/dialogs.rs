@@ -50,7 +50,9 @@ fn row(label: &'static str, control: impl IntoElement) -> impl IntoElement {
         .items_center()
         .gap_3()
         .child(div().w(px(150.)).flex_shrink_0().child(label))
-        .child(div().flex_1().child(control))
+        // `min_w_0`: the control may be narrower than its text, so a long line wraps
+        // instead of pushing the row out of the dialog.
+        .child(div().flex_1().min_w_0().child(control))
 }
 
 /// The Settings form; it keeps its own copy until Save.
@@ -58,19 +60,32 @@ struct SettingsForm {
     s: Settings,
     default_location: Entity<InputState>,
     terminal: Entity<InputState>,
-    /// Whether Everyfile handles folders for other apps (CLI-4); read on a thread.
-    fm: Option<everyfile_desktop::FileManagerStatus>,
+    /// Whether Everyfile handles folders for other apps (CLI-4) and who answers their
+    /// "Show in folder" (CLI-6); read on a thread.
+    fm: Option<FmState>,
+    /// What the last click on the button led to, when it needs saying.
     fm_note: Option<String>,
+    /// The button's change is being made (files, the bus); the button waits for it.
+    fm_busy: bool,
 }
 
+type FmState = (everyfile_desktop::FileManagerStatus, crate::fm1::Answers);
+
 impl SettingsForm {
+    /// The file manager status; it reads files and asks the session bus, so not on the UI
+    /// thread.
+    fn fm_state() -> FmState {
+        (
+            everyfile_desktop::file_manager_status(&everyfile_desktop::Dirs::from_env()),
+            crate::fm1::who_answers(),
+        )
+    }
+
     /// Reads the file manager status off the UI thread.
     fn read_fm(cx: &mut Context<Self>) {
         let (tx, rx) = smol::channel::bounded(1);
         std::thread::spawn(move || {
-            let _ = tx.send_blocking(everyfile_desktop::file_manager_status(
-                &everyfile_desktop::Dirs::from_env(),
-            ));
+            let _ = tx.send_blocking(Self::fm_state());
         });
         cx.spawn(async move |this, cx| {
             if let Ok(st) = rx.recv().await {
@@ -83,27 +98,36 @@ impl SettingsForm {
         .detach();
     }
 
-    /// Makes Everyfile the default file manager, or stops it being one (CLI-4, CLI-6).
+    /// Makes Everyfile the default file manager, or stops it being one (CLI-4, CLI-6). The
+    /// change is made on a thread; the row shows the new state when it is done.
     fn set_fm(&mut self, on: bool, cx: &mut Context<Self>) {
-        let dirs = everyfile_desktop::Dirs::from_env();
-        let result = if on {
-            match std::env::current_exe() {
-                Ok(bin) => everyfile_desktop::make_default_file_manager(&dirs, &bin).map(|w| {
-                    w.map(|w| format!("Saved, but {w}."))
-                        .unwrap_or_else(|| "Folders now open in Everyfile.".into())
-                }),
-                Err(e) => Err(e),
-            }
-        } else {
-            everyfile_desktop::undo_default_file_manager(&dirs)
-                .map(|_| "Everyfile is no longer the default file manager.".into())
-        };
-        self.fm_note = Some(match result {
-            Ok(m) => m,
-            Err(e) => format!("Not changed: {e}"),
-        });
-        Self::read_fm(cx);
+        if self.fm_busy {
+            return;
+        }
+        self.fm_busy = true;
+        self.fm_note = None;
         cx.notify();
+        let (tx, rx) = smol::channel::bounded(1);
+        std::thread::spawn(move || {
+            let note = match crate::fm1::set_default(on) {
+                Ok(Some(w)) => Some(format!("Saved, but {w}.")),
+                Ok(None) => None,
+                Err(e) => Some(format!("Not changed: {e}")),
+            };
+            let _ = tx.send_blocking((note, Self::fm_state()));
+        });
+        cx.spawn(async move |this, cx| {
+            let done = rx.recv().await.ok();
+            let _ = this.update(cx, |f: &mut SettingsForm, cx| {
+                if let Some((note, st)) = done {
+                    f.fm_note = note;
+                    f.fm = Some(st);
+                }
+                f.fm_busy = false;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }
 
@@ -112,12 +136,16 @@ impl Render for SettingsForm {
         let p = theme::palette(cx);
         let s = self.s.clone();
         let mut themes = div().flex().flex_row().gap_1();
+        // The chosen one of a set is drawn as the primary button: the Kit's "selected" look
+        // of a plain button is too close to the unselected one to tell them apart.
         for (choice, label) in ThemeChoice::ALL {
+            let chosen = s.theme == choice;
             themes = themes.child(
                 Button::new(label)
                     .small()
                     .label(label)
-                    .selected(s.theme == choice)
+                    .selected(chosen)
+                    .when(chosen, |b| b.primary())
                     .on_click(cx.listener(move |f, _, _, cx| {
                         f.s.theme = choice;
                         cx.notify();
@@ -129,11 +157,13 @@ impl Render for SettingsForm {
             (Density::Compact, "Compact"),
             (Density::Comfortable, "Comfortable"),
         ] {
+            let chosen = s.density == d;
             density = density.child(
                 Button::new(label)
                     .small()
                     .label(label)
-                    .selected(s.density == d)
+                    .selected(chosen)
+                    .when(chosen, |b| b.primary())
                     .on_click(cx.listener(move |f, _, _, cx| {
                         f.s.density = d;
                         cx.notify();
@@ -168,13 +198,21 @@ impl Render for SettingsForm {
             .child(row(
                 "File manager",
                 {
-                    let is_default = self.fm.as_ref().is_some_and(|f| f.default_in_user_list && f.service_installed);
+                    use crate::fm1::Answers;
+                    let is_default = self
+                        .fm
+                        .as_ref()
+                        .is_some_and(|(f, _)| f.default_in_user_list && f.service_installed);
                     let status = match &self.fm {
                         None => "Checking…".to_string(),
-                        Some(f) if f.effective_default && f.service_installed => {
-                            "Everyfile opens folders for other apps.".into()
+                        Some((f, answers)) if f.effective_default && f.service_installed => {
+                            match answers {
+                                Answers::Everyfile => "Everyfile opens folders for other apps and answers their \"Show in folder\".".into(),
+                                Answers::Other(program) => format!("Everyfile opens folders for other apps. \"Show in folder\" is answered by {program} until that program closes."),
+                                Answers::Nobody | Answers::Unknown => "Everyfile opens folders for other apps.".into(),
+                            }
                         }
-                        Some(f) => match &f.overridden {
+                        Some((f, _)) => match &f.overridden {
                             Some(w) => format!("Another file manager is the default: {w}."),
                             None => "Another file manager opens folders for other apps.".into(),
                         },
@@ -182,6 +220,8 @@ impl Render for SettingsForm {
                     div()
                         .flex()
                         .flex_col()
+                        // The button keeps its own width whatever the line under it says.
+                        .items_start()
                         .gap_1()
                         .child(
                             Button::new("fm-default")
@@ -191,14 +231,18 @@ impl Render for SettingsForm {
                                 } else {
                                     "Make Everyfile the default"
                                 })
-                                .disabled(self.fm.is_none())
+                                .disabled(self.fm.is_none() || self.fm_busy)
                                 .on_click(cx.listener(move |f, _, _, cx| f.set_fm(!is_default, cx))),
                         )
                         .child(
                             div()
                                 .text_size(px(12.))
                                 .text_color(p.weak)
-                                .child(self.fm_note.clone().unwrap_or(status)),
+                                .child(if self.fm_busy {
+                                    "Working…".to_string()
+                                } else {
+                                    self.fm_note.clone().unwrap_or(status)
+                                }),
                         )
                 },
             ))
@@ -226,6 +270,7 @@ pub fn settings(e: &mut Explorer, window: &mut Window, cx: &mut Context<Explorer
             terminal,
             fm: None,
             fm_note: None,
+            fm_busy: false,
         }
     });
     let this = cx.entity().downgrade();

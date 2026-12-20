@@ -28,7 +28,9 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 }
 
 /// The request as lines: `f`, `s`, `q` or `t` (the activation token, CLI-3), a space, and
-/// the bytes in hex.
+/// the bytes in hex; `p` (with nothing after the space) asks for the Properties of the
+/// `s` items. A kind the running instance does not know is skipped, so a newer second
+/// start can talk to an older running one.
 fn encode(l: &Launch, token: Option<&str>) -> String {
     // `w` marks a real request; a bare connection (a probe) opens nothing.
     let mut out = String::from("w \n");
@@ -43,6 +45,9 @@ fn encode(l: &Launch, token: Option<&str>) -> String {
     }
     if let Some(q) = &l.query {
         out += &format!("q {}\n", hex(q.as_bytes()));
+    }
+    if l.properties {
+        out += "p \n";
     }
     out
 }
@@ -64,6 +69,7 @@ fn decode(lines: impl Iterator<Item = String>) -> Option<(Launch, Option<String>
             "s" => l.select.push(path()),
             "q" => l.query = Some(String::from_utf8_lossy(&bytes).into_owned()),
             "t" => token = String::from_utf8(bytes).ok().filter(|t| t.len() <= 1024),
+            "p" => l.properties = true,
             "w" => real = true,
             _ => {}
         }
@@ -78,52 +84,45 @@ fn own_token() -> Option<String> {
         .find_map(|k| std::env::var(k).ok().filter(|t| !t.is_empty()))
 }
 
-pub enum Start {
-    /// The running instance took the request; this process is done.
-    Forwarded,
-    /// This is the instance; serve later requests from the listener, if there is one.
-    Primary(Option<UnixListener>),
-}
-
-/// Hands the request to a running instance, or becomes the instance.
-pub fn forward_or_listen(launch: &Launch) -> Start {
+/// Hands a request to the running instance, with the activation token to raise its window
+/// with. False when no instance took it.
+pub fn forward(launch: &Launch, token: Option<&str>) -> bool {
     let Some(path) = socket_path() else {
-        return Start::Primary(None);
+        return false;
     };
     if let Ok(mut s) = UnixStream::connect(&path)
-        && s.write_all(encode(launch, own_token().as_deref()).as_bytes())
-            .is_ok()
+        && s.write_all(encode(launch, token).as_bytes()).is_ok()
         && s.shutdown(std::net::Shutdown::Write).is_ok()
     {
         // Wait for the reply, so the request is not lost if the instance is quitting.
         let mut reply = String::new();
-        if BufReader::new(&s).read_line(&mut reply).is_ok() && reply.trim() == "ok" {
-            return Start::Forwarded;
-        }
+        return BufReader::new(&s).read_line(&mut reply).is_ok() && reply.trim() == "ok";
     }
-    // No instance answers: a socket left by one that crashed is replaced.
+    false
+}
+
+/// A second start: hands this process's request and token to the running instance. False
+/// when there is none, and this process is to become the instance.
+pub fn forward_own(launch: &Launch) -> bool {
+    forward(launch, own_token().as_deref())
+}
+
+/// Becomes the instance: listens for later starts. `None` when there is no runtime folder
+/// or the socket cannot be made; this process then runs as a separate instance.
+pub fn listen() -> Option<UnixListener> {
+    let path = socket_path()?;
+    // No instance answered: a socket left by one that crashed is replaced.
     let _ = std::fs::remove_file(&path);
     match UnixListener::bind(&path) {
-        Ok(l) => Start::Primary(Some(l)),
+        Ok(l) => Some(l),
         Err(e) => {
             log::warn!(
                 "cannot listen on {}: {e}; running as a separate instance",
                 path.display()
             );
-            Start::Primary(None)
+            None
         }
     }
-}
-
-/// For `--dbus-service`: steps aside if an instance runs (it serves the bus itself),
-/// else becomes the instance without opening anything.
-pub fn listen_only() -> Start {
-    if let Some(path) = socket_path()
-        && UnixStream::connect(&path).is_ok()
-    {
-        return Start::Forwarded;
-    }
-    forward_or_listen(&Launch::default())
 }
 
 /// Opens a window for each request that arrives (on the UI thread).
@@ -188,10 +187,23 @@ mod tests {
             ],
             select: vec![PathBuf::from("/x\ny")],
             query: Some("ext:rs 日本".into()),
-            properties: false,
+            properties: true,
         };
         let text = encode(&l, Some("tok-1"));
         let (back, token) = decode(text.lines().map(str::to_string)).expect("a request");
+        assert!(back.properties);
+        // Without it, no `p` line: what an instance of an earlier version sends and reads.
+        let plain = Launch {
+            properties: false,
+            ..l.clone()
+        };
+        assert!(
+            !encode(&plain, None)
+                .lines()
+                .any(|line| line.starts_with('p'))
+        );
+        let (plain_back, _) = decode(encode(&plain, None).lines().map(str::to_string)).unwrap();
+        assert!(!plain_back.properties);
         assert!(
             decode(std::iter::empty()).is_none(),
             "a probe is not a request"

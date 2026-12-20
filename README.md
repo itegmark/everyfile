@@ -91,8 +91,11 @@ only about folders that user can read. The status bar says "live" while it is co
 - Copy and paste, and drag and drop, with other file managers and apps.
 - Open with and the default app for each type; Open in terminal.
 - Removable drives appear when plugged in; mount, eject and a Devices overview.
-- Settings ▸ File manager makes Everyfile the default, so "Show in folder" in other apps
-  opens it (`org.freedesktop.FileManager1`).
+- Settings ▸ File manager makes Everyfile the default: folders opened by other apps open
+  in it, and "Show in folder" or "Open containing folder" in other apps shows the item in
+  Everyfile. A small background service without a window, started at login, answers those
+  requests (`org.freedesktop.FileManager1`); on COSMIC it takes over from the desktop's
+  own file manager.
 
 ![Grouping by type](docs/screenshots/group-type-blueberry.png)
 

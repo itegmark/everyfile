@@ -177,6 +177,7 @@ fn act(
         "group" => e.set_group_by(crate::model::groups::GroupBy::Type, cx),
         "group-date" => e.set_group_by(crate::model::groups::GroupBy::Modified, cx),
         "devices" => crate::dialogs::devices(e, window, cx),
+        "settings" => crate::dialogs::settings(e, window, cx),
         "extract" => {
             select(e, "archive-2026.zip");
             e.extract(home.join("Downloads/archive-2026.zip"), false, window, cx);

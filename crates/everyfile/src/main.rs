@@ -27,7 +27,8 @@ mod view_list;
 mod view_nav;
 mod window;
 
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
 use gpui_kit::*;
 
@@ -38,15 +39,20 @@ Everyfile: a file explorer for Linux with instant whole-disk search
 
 Usage: everyfile [OPTIONS] [PATH|QUERY...]
 
-  PATH...          open each folder in a tab; a file opens its folder, selected
-  QUERY...         words that are not paths are searched for everywhere
-  --search QUERY   search everywhere for QUERY
-  --rescan         ignore the saved index and build a new one
-  --new-instance   do not hand the request to a running Everyfile
-  --new-window     open a window (as every start does)
-  --dbus-service   start without a window and serve org.freedesktop.FileManager1
-  --version        print the version
-  -h, --help       show this help
+  PATH...            open each folder in a tab; a file opens its folder, selected
+  QUERY...           words that are not paths are searched for everywhere
+  --search QUERY     search everywhere for QUERY
+  --folder PATH      open PATH as a folder
+  --select PATH      open PATH's folder with PATH selected, also when PATH is a folder
+  --properties PATH  the same, and show PATH's properties
+  --rescan           ignore the saved index and build a new one
+  --new-instance     do not hand the request to a running Everyfile
+  --new-window       open a window (as every start does)
+  --dbus-service     no window: answer \"Show in folder\" from other apps
+                     (org.freedesktop.FileManager1) while Everyfile is the default
+                     file manager. Settings starts this at login.
+  --version          print the version
+  -h, --help         show this help
 
 Settings: ~/.config/everyfile/settings.toml (… → Settings).
 Indexed folders: ~/.config/everyfile/config.toml (see `ew config`).";
@@ -60,7 +66,11 @@ impl log::Log for StderrLog {
     }
     fn log(&self, r: &log::Record) {
         if self.enabled(r.metadata()) {
-            eprintln!(
+            // Not `eprintln!`, which panics when standard error is gone (the terminal the
+            // app was started from was closed).
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr(),
                 "everyfile: {}: {}",
                 r.level().as_str().to_lowercase(),
                 r.args()
@@ -79,13 +89,22 @@ struct Args {
 }
 
 fn parse_args() -> Result<Args, i32> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| everyfile_fs::places::home());
+    parse(std::env::args_os().skip(1), &cwd)
+}
+
+/// Parses the arguments after the program's name; relative paths are taken from `cwd`.
+/// `Err` is the exit code after a message (or `--help`, `--version`) was printed.
+fn parse(mut args: impl Iterator<Item = OsString>, cwd: &Path) -> Result<Args, i32> {
     let mut launch = Launch::default();
     let mut use_cache = true;
     let mut new_instance = false;
     let mut dbus_service = false;
     let mut words = Vec::new();
-    let mut args = std::env::args_os().skip(1);
-    let cwd = std::env::current_dir().unwrap_or_else(|_| everyfile_fs::places::home());
+    let absolute = |p: OsString| {
+        let p = PathBuf::from(p);
+        if p.is_absolute() { p } else { cwd.join(p) }
+    };
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--rescan") => use_cache = false,
@@ -107,6 +126,25 @@ fn parse_args() -> Result<Args, i32> {
                     return Err(2);
                 }
             },
+            // What the path is comes from the flag, not from what is on disk: this is how
+            // the background service passes on another app's request (CLI-6).
+            Some(flag @ ("--folder" | "--select" | "--properties")) => match args.next() {
+                Some(p) => {
+                    let p = absolute(p);
+                    match flag {
+                        "--folder" => launch.folders.push(p),
+                        "--select" => launch.select.push(p),
+                        _ => {
+                            launch.select.push(p);
+                            launch.properties = true;
+                        }
+                    }
+                }
+                None => {
+                    eprintln!("everyfile: {flag} needs a path");
+                    return Err(2);
+                }
+            },
             Some(s) if s.starts_with("--") => {
                 eprintln!("everyfile: unknown option {s}; see --help");
                 return Err(2);
@@ -122,8 +160,7 @@ fn parse_args() -> Result<Args, i32> {
                 }
             }
             _ => {
-                let p = PathBuf::from(&arg);
-                let p = if p.is_absolute() { p } else { cwd.join(p) };
+                let p = absolute(arg.clone());
                 match std::fs::metadata(&p) {
                     Ok(m) if m.is_dir() => launch.folders.push(p),
                     Ok(_) => launch.select.push(p),
@@ -143,6 +180,15 @@ fn parse_args() -> Result<Args, i32> {
     })
 }
 
+/// Whether the environment names a display server, by the toolkit's own rule (a set but
+/// empty variable names none). `GPUI_HEADLESS` asks for no display on purpose.
+fn names_a_display() -> bool {
+    std::env::var_os("GPUI_HEADLESS").is_some()
+        || ["WAYLAND_DISPLAY", "DISPLAY"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
 fn main() {
     let _ = log::set_logger(&StderrLog).map(|()| log::set_max_level(log::LevelFilter::Debug));
     everyfile_core::config::adopt_earlier_name();
@@ -156,27 +202,34 @@ fn main() {
         Err(code) => std::process::exit(code),
     };
 
+    if dbus_service {
+        // The background service of CLI-6: no window, and the toolkit is never started.
+        std::process::exit(fm1::hold());
+    }
+
     #[cfg(feature = "screenshot")]
     if let Some(out) = std::env::var_os("EVERYFILE_SCREENSHOT") {
         shot::run(PathBuf::from(out), launch);
         return;
     }
 
-    // A second start opens a window in the running instance (TRD WIN-6).
+    // A second start opens a window in the running instance (TRD WIN-6). That needs no
+    // display here: the request may come from a session that has none.
+    if !new_instance && instance::forward_own(&launch) {
+        return;
+    }
+    // Without a display the toolkit would start headless and open a window nobody can see
+    // or close, and this process would stay behind for good.
+    if !names_a_display() {
+        eprintln!(
+            "everyfile: no display to open a window on: neither WAYLAND_DISPLAY nor DISPLAY is set"
+        );
+        std::process::exit(1);
+    }
     let listener = if new_instance {
         None
-    } else if dbus_service {
-        // Started by D-Bus: a running instance would own the name already, so this is the
-        // first; it opens windows only for requests.
-        match instance::listen_only() {
-            instance::Start::Forwarded => return,
-            instance::Start::Primary(l) => l,
-        }
     } else {
-        match instance::forward_or_listen(&launch) {
-            instance::Start::Forwarded => return,
-            instance::Start::Primary(l) => l,
-        }
+        instance::listen()
     };
 
     gpui_kit::application()
@@ -186,9 +239,79 @@ fn main() {
             if let Some(l) = listener {
                 instance::serve(l, cx);
             }
-            fm1::start(dbus_service, cx);
-            if !dbus_service {
-                window::open(launch, cx);
+            // A separate instance leaves the "Show in folder" service to the main one.
+            if !new_instance {
+                fm1::keep_serving();
             }
+            window::open(launch, cx);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    // Named one by one: a glob would also bring in the toolkit's own `test` attribute.
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+
+    use super::{Args, parse};
+
+    fn parsed(args: &[&str], cwd: &Path) -> Args {
+        match parse(args.iter().map(OsString::from), cwd) {
+            Ok(a) => a,
+            Err(code) => panic!("exit code {code} for {args:?}"),
+        }
+    }
+
+    #[test]
+    fn paths_are_sorted_by_what_they_are() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir(t.path().join("dir")).unwrap();
+        std::fs::write(t.path().join("file.txt"), b"x").unwrap();
+        let a = parsed(&["dir", "file.txt", "two", "words"], t.path());
+        assert_eq!(a.launch.folders, [t.path().join("dir")]);
+        assert_eq!(a.launch.select, [t.path().join("file.txt")]);
+        assert_eq!(a.launch.query.as_deref(), Some("two words"));
+        assert!(!a.launch.properties && a.use_cache && !a.new_instance && !a.dbus_service);
+    }
+
+    #[test]
+    fn flags_say_what_a_path_is() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir(t.path().join("dir")).unwrap();
+        // A folder to select in its parent, a folder that is gone, a relative path.
+        let a = parsed(
+            &[
+                "--select",
+                "dir",
+                "--folder",
+                "/gone/folder",
+                "--select",
+                "/a/-b",
+            ],
+            t.path(),
+        );
+        assert_eq!(
+            a.launch.select,
+            [t.path().join("dir"), PathBuf::from("/a/-b")]
+        );
+        assert_eq!(a.launch.folders, [PathBuf::from("/gone/folder")]);
+        assert_eq!(a.launch.query, None);
+        assert!(!a.launch.properties);
+
+        let a = parsed(&["--properties", "/etc/hosts"], t.path());
+        assert_eq!(a.launch.select, [PathBuf::from("/etc/hosts")]);
+        assert!(a.launch.properties);
+
+        assert!(parsed(&["--dbus-service"], t.path()).dbus_service);
+        for incomplete in ["--select", "--folder", "--properties", "--search"] {
+            assert_eq!(
+                parse([OsString::from(incomplete)].into_iter(), t.path()).err(),
+                Some(2)
+            );
+        }
+        assert_eq!(
+            parse([OsString::from("--no-such-flag")].into_iter(), t.path()).err(),
+            Some(2)
+        );
+    }
 }

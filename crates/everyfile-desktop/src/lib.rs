@@ -27,10 +27,10 @@ pub use apps::{AppDb, OverrideWarning};
 pub use dirs::Dirs;
 pub use entry::{AppInfo, EntryError};
 pub use filemanager::{
-    FileManagerStatus, file_manager_status, is_default_file_manager, make_default_file_manager,
-    undo_default_file_manager,
+    FileManagerStatus, ensure_login_entry, file_manager_status, is_default_file_manager,
+    make_default_file_manager, undo_default_file_manager,
 };
-pub use launch::{LaunchOptions, launch, open_terminal, plan, spawn_detached};
+pub use launch::{LaunchOptions, launch, open_terminal, plan, spawn_detached, spawn_service};
 pub use terminal::{Plan, terminal_command, terminal_run_command};
 
 /// The applications for `mime`, default first (loads an [`AppDb`]; keep one around when
